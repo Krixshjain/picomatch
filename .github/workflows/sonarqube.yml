@@ -1,0 +1,94 @@
+# Operator template: substitute Krixshjain/picomatch and master,
+# review project/OIDC binding and coverage configuration, then pin the deployed Git blob.
+name: SonarQube
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sonarqube:
+    name: SonarQube
+    if: >-
+      github.repository == 'Krixshjain/picomatch' &&
+      (github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'night-crew/')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad
+        id: auth
+      - name: Prepare the PR analysis evidence path
+        if: github.event_name == 'pull_request'
+        id: report
+        shell: bash
+        env:
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [[ "$HEAD_BRANCH" =~ ^night-crew/[a-f0-9]{64}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          printf 'file=%s/report-task.txt\n' "$(mktemp -d "$RUNNER_TEMP/night-crew-sonar.XXXXXXXX")" >> "$GITHUB_OUTPUT"
+      # Operators must add any genuine project-specific coverage generation that their gate
+      # requires before this step. Never replace production coverage or change gate thresholds.
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm install
+      - name: Generate coverage
+        run: npm run test:ci
+      - name: Verify coverage
+        run: test -s coverage/lcov.info
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
+        with:
+          args: >
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
+            ${{ steps.report.outputs.file && format('-Dsonar.scanner.metadataFilePath={0}', steps.report.outputs.file) || '' }}
+            ${{ github.event_name == 'pull_request' && format('-Dsonar.pullrequest.key={0} -Dsonar.pullrequest.branch={1} -Dsonar.pullrequest.base=master -Dsonar.scm.revision={2}', github.event.pull_request.number, github.event.pull_request.head.ref, github.event.pull_request.head.sha) || '' }}
+      - name: Record SonarQube PR evidence
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          REPORT: ${{ steps.report.outputs.file }}
+          EXPECTED_PROJECT: ${{ steps.auth.outputs.project-key }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          test -f "$REPORT" && test ! -L "$REPORT" && test "$(wc -c < "$REPORT")" -le 8192 || exit 1
+          property() {
+            awk -v key="$1" 'index($0, key "=") == 1 { n++; value=substr($0, length(key)+2) }
+              END { if (n != 1 || value == "") exit 1; sub(/\r$/, "", value); print value }' "$REPORT"
+          }
+          project=$(property projectKey)
+          task=$(property ceTaskId)
+          server=$(property serverUrl)
+          url=$(property ceTaskUrl)
+          revision=$(git rev-parse --verify HEAD)
+          [[ "$project" =~ ^[a-zA-Z0-9_.:-]{1,400}$ && "$project" == "$EXPECTED_PROJECT" ]]
+          [[ "$task" =~ ^[a-zA-Z0-9_-]{1,100}$ && "$revision" =~ ^[a-f0-9]{40}$ && "$revision" == "$EXPECTED_SHA" ]]
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$HEAD_BRANCH" =~ ^night-crew/[a-f0-9]{64}$ && "$BASE_BRANCH" == master ]]
+          [[ "$server" =~ ^https://(sonarcloud\.io|sonarqube\.us|sonarqube\.au)/?$ ]]
+          server=${server%/}
+          [[ "$url" == "$server/api/ce/task?id=$task" ]]
+          evidence=$(jq -cn --arg taskId "$task" --arg projectKey "$project" --arg origin "$server" --arg revision "$revision" \
+            --arg pr "$PR_NUMBER" --arg head "$HEAD_BRANCH" --arg base "$BASE_BRANCH" \
+            '{taskId:$taskId,projectKey:$projectKey,origin:$origin,revision:$revision,pr:$pr,head:$head,base:$base}')
+          printf 'NIGHT_CREW_SONAR_EVIDENCE_V1 %s\n' "$evidence"
